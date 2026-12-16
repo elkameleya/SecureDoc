@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+*.db
+storage/*
+!storage/.gitkeep
+.pytest_cache/
+.coverage
+htmlcov/
+.venv-1/

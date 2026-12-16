@@ -1,0 +1,1547 @@
+
+===== C:\Users\Aya\SecureDoc\app\__init__.py =====
+
+===== C:\Users\Aya\SecureDoc\app\main.py =====
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+# Database
+from app.database.connection import Base, engine
+
+# Import models so SQLAlchemy registers all tables
+from app.database import models
+
+# Routers
+from app.routers import auth, users, documents
+
+
+# =====================================================
+# DATABASE INITIALIZATION
+# =====================================================
+
+Base.metadata.create_all(bind=engine)
+
+
+# =====================================================
+# FASTAPI APPLICATION
+# =====================================================
+
+app = FastAPI(
+    title="SecureDoc API",
+    description="""
+    SecureDoc - Secure Document Management System
+
+    Security features:
+    - JWT Authentication
+    - Role-Based Access Control (RBAC)
+    - Admin, Editor and Viewer roles
+    - Document ownership verification
+    - Protection against IDOR vulnerabilities
+    - Secure document upload and download
+    """,
+    version="1.0.0",
+)
+
+
+# =====================================================
+# CORS CONFIGURATION
+# =====================================================
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# =====================================================
+# ROUTER REGISTRATION
+# =====================================================
+
+app.include_router(auth.router)
+app.include_router(users.router)
+app.include_router(documents.router)
+
+
+# =====================================================
+# ROOT ENDPOINT
+# =====================================================
+
+@app.get("/")
+def root():
+
+    return {
+        "application": "SecureDoc",
+        "message": "Secure Document Management API",
+        "version": "1.0.0",
+        "status": "running",
+        "documentation": "/docs",
+    }
+
+
+# =====================================================
+# HEALTH CHECK
+# =====================================================
+
+@app.get("/health")
+def health_check():
+
+    return {
+        "status": "healthy",
+        "database": "initialized",
+        "authentication": "JWT",
+        "authorization": "RBAC",
+    }
+
+===== C:\Users\Aya\SecureDoc\app\core\__init__.py =====
+
+===== C:\Users\Aya\SecureDoc\app\core\config.py =====
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    APP_NAME: str = "SecureDoc API"
+    APP_VERSION: str = "1.0.0"
+    ENVIRONMENT: str = "development"
+    DEBUG: bool = False
+
+    SECRET_KEY: str
+    ALGORITHM: str = "HS256"
+
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+
+    DATABASE_URL: str = "sqlite:///./securedoc.db"
+    STORAGE_DIR: str = "./storage"
+    MAX_UPLOAD_SIZE_MB: int = 10
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore"
+    )
+
+
+settings = Settings()
+
+===== C:\Users\Aya\SecureDoc\app\core\dependencies.py =====
+
+from fastapi import Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
+from sqlalchemy.orm import Session
+
+from app.core.security import decode_access_token
+from app.database.connection import get_db
+from app.database.models import User
+
+
+oauth2_scheme = OAuth2PasswordBearer(
+    tokenUrl="/api/auth/login"
+)
+
+
+def get_current_user(
+    token: str = Depends(oauth2_scheme),
+    db: Session = Depends(get_db)
+) -> User:
+
+    credentials_exc = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+    payload = decode_access_token(token)
+
+    if not payload or "sub" not in payload:
+        raise credentials_exc
+
+    user = db.query(User).filter(
+        User.username == payload["sub"]
+    ).first()
+
+    if not user or not user.is_active:
+        raise credentials_exc
+
+    return user
+
+===== C:\Users\Aya\SecureDoc\app\core\permissions.py =====
+
+from fastapi import Depends, HTTPException, status
+
+from app.core.dependencies import get_current_user
+from app.database.models import User, Document, RoleEnum
+
+
+# ==========================================
+# 1. ROLE-BASED ACCESS CONTROL
+# ==========================================
+
+def require_roles(*allowed_roles: RoleEnum):
+
+    def role_checker(
+        current_user: User = Depends(get_current_user)
+    ) -> User:
+
+        if current_user.role not in allowed_roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient permissions for this operation",
+            )
+
+        return current_user
+
+    return role_checker
+
+
+require_admin = require_roles(RoleEnum.ADMIN)
+
+require_editor_or_admin = require_roles(
+    RoleEnum.ADMIN,
+    RoleEnum.EDITOR
+)
+
+require_any_role = require_roles(
+    RoleEnum.ADMIN,
+    RoleEnum.EDITOR,
+    RoleEnum.VIEWER
+)
+
+
+# ==========================================
+# 2. DOCUMENT OWNERSHIP / IDOR PROTECTION
+# ==========================================
+
+def verify_document_access(
+    document: Document,
+    current_user: User,
+    write: bool = False
+) -> None:
+
+    # Admin has full access
+    if current_user.role == RoleEnum.ADMIN:
+        return
+
+    # Users cannot access documents belonging to others
+    if document.owner_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found",
+        )
+
+    # Viewer has read-only permissions
+    if write and current_user.role == RoleEnum.VIEWER:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Viewers have read-only access",
+        )
+
+===== C:\Users\Aya\SecureDoc\app\core\security.py =====
+
+import hashlib
+import secrets
+
+from datetime import datetime, timedelta, timezone
+
+import jwt
+from jwt.exceptions import InvalidTokenError
+from pwdlib import PasswordHash
+
+from app.core.config import settings
+
+
+# Password hashing using Argon2
+password_hash = PasswordHash.recommended()
+
+
+def hash_password(password: str) -> str:
+    return password_hash.hash(password)
+
+
+def verify_password(
+    plain_password: str,
+    hashed_password: str
+) -> bool:
+    return password_hash.verify(
+        plain_password,
+        hashed_password
+    )
+
+
+# JWT access token
+def create_access_token(subject: str, role: str) -> str:
+
+    expire = datetime.now(timezone.utc) + timedelta(
+        minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES
+    )
+
+    payload = {
+        "sub": subject,
+        "role": role,
+        "type": "access",
+        "exp": expire
+    }
+
+    return jwt.encode(
+        payload,
+        settings.SECRET_KEY,
+        algorithm=settings.ALGORITHM
+    )
+
+
+# Generate refresh token and its SHA-256 hash
+def generate_refresh_token() -> tuple[str, str]:
+
+    raw_token = secrets.token_urlsafe(48)
+
+    token_hash = hashlib.sha256(
+        raw_token.encode("utf-8")
+    ).hexdigest()
+
+    return raw_token, token_hash
+
+
+# Hash an existing refresh token
+def hash_token(raw_token: str) -> str:
+
+    return hashlib.sha256(
+        raw_token.encode("utf-8")
+    ).hexdigest()
+
+
+# Decode and validate access token
+def decode_access_token(token: str) -> dict | None:
+
+    try:
+        payload = jwt.decode(
+            token,
+            settings.SECRET_KEY,
+            algorithms=[settings.ALGORITHM]
+        )
+
+        if payload.get("type") != "access":
+            return None
+
+        return payload
+
+    except InvalidTokenError:
+        return None
+
+===== C:\Users\Aya\SecureDoc\app\database\__init__.py =====
+
+===== C:\Users\Aya\SecureDoc\app\database\connection.py =====
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker, declarative_base
+
+from app.core.config import settings
+
+
+connect_args = {}
+
+if settings.DATABASE_URL.startswith("sqlite"):
+    connect_args = {"check_same_thread": False}
+
+
+engine = create_engine(
+    settings.DATABASE_URL,
+    connect_args=connect_args
+)
+
+SessionLocal = sessionmaker(
+    autocommit=False,
+    autoflush=False,
+    bind=engine
+)
+
+Base = declarative_base()
+
+
+def get_db():
+    db = SessionLocal()
+
+    try:
+        yield db
+    finally:
+        db.close()
+
+===== C:\Users\Aya\SecureDoc\app\database\models.py =====
+import enum
+from datetime import datetime, timezone
+from sqlalchemy import (
+    Column, Integer, String, Boolean,
+    DateTime, ForeignKey, Text, Enum
+)
+from sqlalchemy.orm import relationship
+from app.database.connection import Base
+
+class RoleEnum(str, enum.Enum):
+    ADMIN = "admin"
+    EDITOR = "editor"
+    VIEWER = "viewer"
+
+class User(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True, index=True)
+    username = Column(String(50), unique=True, index=True, nullable=False)
+    email = Column(String(120), unique=True, index=True, nullable=False)
+    hashed_password = Column(String(255), nullable=False)
+    role = Column(Enum(RoleEnum), default=RoleEnum.VIEWER, nullable=False)
+    is_active = Column(Boolean, default=True, nullable=False)
+    created_at = Column(
+    DateTime(timezone=True),
+    default=lambda: datetime.now(timezone.utc),
+    nullable=False
+)
+    audit_logs = relationship("AuditLog", back_populates="user")
+    refresh_tokens = relationship("RefreshToken", back_populates="user")
+    documents = relationship("Document", back_populates="owner")
+
+class RefreshToken(Base):
+    __tablename__ = "refresh_tokens"
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    token_hash = Column(String(64), unique=True, index=True, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    revoked = Column(Boolean, default=False, nullable=False)
+    created_at = Column(
+    DateTime(timezone=True),
+    default=lambda: datetime.now(timezone.utc),
+    nullable=False
+)
+
+    user = relationship("User", back_populates="refresh_tokens")
+
+class Document(Base):
+    __tablename__ = "documents"
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String(200), nullable=False)
+    filename = Column(String(255), nullable=False)
+    stored_path = Column(String(500), nullable=False)
+    content_type = Column(String(100), nullable=False)
+    file_size = Column(Integer, nullable=False)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    created_at = Column(
+    DateTime(timezone=True),
+    default=lambda: datetime.now(timezone.utc),
+    nullable=False
+)
+    updated_at = Column(
+    DateTime(timezone=True),
+    default=lambda: datetime.now(timezone.utc),
+    onupdate=lambda: datetime.now(timezone.utc),
+    nullable=False
+)
+    owner = relationship("User", back_populates="documents")
+
+class AuditLog(Base):
+    __tablename__ = "audit_logs"
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    username = Column(String(50), nullable=True)
+    action = Column(String(100), nullable=False)       # e.g., LOGIN_SUCCESS, DOC_READ, DOC_DELETE
+    resource = Column(String(200), nullable=True)      # e.g., document:12
+    status = Column(String(20), nullable=False)        # SUCCESS or DENIED
+    ip_address = Column(String(45), nullable=True)
+    details = Column(Text, nullable=True)
+    timestamp = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    user = relationship("User", back_populates="audit_logs")
+
+===== C:\Users\Aya\SecureDoc\app\middleware\__init__.py =====
+
+===== C:\Users\Aya\SecureDoc\app\middleware\rate_limit.py =====
+from fastapi import Request
+from fastapi.responses import JSONResponse
+from slowapi import Limiter
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
+
+# Global default: 60 requests per minute per client IP
+limiter = Limiter(key_func=get_remote_address, default_limits=["60/minute"])
+
+
+def rate_limit_exceeded_handler(request: Request, exc: RateLimitExceeded) -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        content={
+            "detail": "Rate limit exceeded. Too many requests, please try again later.",
+            "limit": str(exc.detail),
+        },
+    )
+
+===== C:\Users\Aya\SecureDoc\app\middleware\security_headers.py =====
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+
+
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["X-XSS-Protection"] = "0"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+
+        # Allow Swagger UI assets on /docs and /redoc while keeping API responses strict
+        if request.url.path in {"/docs", "/redoc", "/openapi.json"}:
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; "
+                "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+                "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+                "img-src 'self' data: https://fastapi.tiangolo.com;"
+            )
+        else:
+            response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none';"
+            response.headers["Cache-Control"] = "no-store"
+
+        return response
+
+===== C:\Users\Aya\SecureDoc\app\routers\__init__.py =====
+
+===== C:\Users\Aya\SecureDoc\app\routers\audit.py =====
+
+===== C:\Users\Aya\SecureDoc\app\routers\auth.py =====
+
+
+
+from datetime import datetime, timedelta, timezone
+from app.core.dependencies import get_current_user
+from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from sqlalchemy.orm import Session
+from sqlalchemy import or_
+
+
+
+
+
+from app.database.connection import get_db
+from app.database.models import User, RefreshToken, RoleEnum
+from app.core.security import (
+    hash_password,
+    verify_password,
+    create_access_token,
+    generate_refresh_token,
+    hash_token,
+    decode_access_token
+)
+from app.core.config import settings
+
+from app.schemas.auth import (
+    UserRegister,
+    UserLogin,
+    UserResponse,
+    TokenResponse,
+    RefreshRequest,
+    LogoutRequest,
+    MessageResponse
+)
+
+
+router = APIRouter(
+    prefix="/api/auth",
+    tags=["Authentication"]
+)
+
+bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+    db: Session = Depends(get_db)
+):
+    if credentials is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+            headers={"WWW-Authenticate": "Bearer"}
+        )
+
+    payload = decode_access_token(credentials.credentials)
+
+    if not payload or not payload.get("sub"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired access token"
+        )
+
+    try:
+        user_id = int(payload["sub"])
+    except (ValueError, TypeError):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid access token"
+        )
+
+    user = db.query(User).filter(User.id == user_id).first()
+
+    if not user or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not found or inactive"
+        )
+
+    return user
+
+
+def create_token_pair(user: User, db: Session):
+
+    access_token = create_access_token(
+        subject=str(user.id),
+        role=user.role.value
+    )
+
+    raw_refresh_token, refresh_hash = generate_refresh_token()
+
+    expires_at = datetime.now(timezone.utc) + timedelta(
+        days=settings.REFRESH_TOKEN_EXPIRE_DAYS
+    )
+
+    # Store only the hash, never the raw token
+    token_record = RefreshToken(
+        user_id=user.id,
+        token_hash=refresh_hash,
+        expires_at=expires_at.replace(tzinfo=None),
+        revoked=False
+    )
+
+    db.add(token_record)
+
+    return {
+        "access_token": access_token,
+        "refresh_token": raw_refresh_token,
+        "token_type": "bearer",
+        "expires_in": settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60
+    }
+
+
+@router.post(
+    "/register",
+    response_model=UserResponse,
+    status_code=status.HTTP_201_CREATED
+)
+def register(
+    data: UserRegister,
+    db: Session = Depends(get_db)
+):
+
+    existing_user = db.query(User).filter(
+        or_(
+            User.username == data.username,
+            User.email == data.email
+        )
+    ).first()
+
+    if existing_user:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Username or email already registered"
+        )
+
+    user = User(
+        username=data.username,
+        email=data.email,
+        hashed_password=hash_password(data.password),
+        role=RoleEnum.VIEWER,
+        is_active=True
+    )
+
+    db.add(user)
+
+    try:
+        db.commit()
+        db.refresh(user)
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to create account"
+        )
+
+    return user
+
+
+@router.post("/login", response_model=TokenResponse)
+def login(
+    data: UserLogin,
+    db: Session = Depends(get_db)
+):
+
+    user = db.query(User).filter(
+        User.email == data.email
+    ).first()
+
+    # Use a generic error to avoid revealing which accounts exist
+    if not user or not verify_password(
+        data.password,
+        user.hashed_password
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect email or password"
+        )
+
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is inactive"
+        )
+
+    token_data = create_token_pair(user, db)
+
+    db.commit()
+
+    return token_data
+
+
+@router.get("/me", response_model=UserResponse)
+def get_me(
+    current_user: User = Depends(get_current_user)
+):
+    return current_user
+
+
+@router.post("/refresh", response_model=TokenResponse)
+def refresh_tokens(
+    data: RefreshRequest,
+    db: Session = Depends(get_db)
+):
+
+    token_hash = hash_token(data.refresh_token)
+
+    token_record = db.query(RefreshToken).filter(
+        RefreshToken.token_hash == token_hash
+    ).with_for_update().first()
+
+    if not token_record:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid refresh token"
+        )
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    if token_record.revoked or token_record.expires_at <= now:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Expired or revoked refresh token"
+        )
+
+    user = db.query(User).filter(
+        User.id == token_record.user_id
+    ).first()
+
+    if not user or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not found or inactive"
+        )
+
+    # Revoke the old token before issuing a replacement
+    token_record.revoked = True
+
+    new_tokens = create_token_pair(user, db)
+
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to rotate refresh token"
+        )
+
+    return new_tokens
+
+
+@router.post("/logout", response_model=MessageResponse)
+def logout(
+    data: LogoutRequest,
+    db: Session = Depends(get_db)
+):
+
+    token_hash = hash_token(data.refresh_token)
+
+    token_record = db.query(RefreshToken).filter(
+        RefreshToken.token_hash == token_hash
+    ).first()
+
+    if token_record and not token_record.revoked:
+        token_record.revoked = True
+        db.commit()
+
+    return {
+        "message": "Logout processed"
+    }
+
+===== C:\Users\Aya\SecureDoc\app\routers\documents.py =====
+
+import uuid
+from pathlib import Path
+
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    UploadFile,
+    File,
+    Form,
+    status,
+)
+from fastapi.responses import FileResponse
+from sqlalchemy.orm import Session
+
+from app.database.connection import get_db
+from app.database.models import User, Document, RoleEnum
+
+from app.core.config import settings
+
+from app.core.permissions import (
+    require_editor_or_admin,
+    require_any_role,
+    verify_document_access,
+)
+
+from app.schemas.document import (
+    DocumentResponse,
+    DocumentUpdate,
+)
+
+
+# =====================================================
+# CONFIGURATION
+# =====================================================
+
+router = APIRouter(
+    prefix="/api/documents",
+    tags=["Documents - RBAC"],
+)
+
+MAX_FILE_SIZE = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+
+STORAGE_DIR = Path(settings.STORAGE_DIR).resolve()
+STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# =====================================================
+# HELPER 1: GET DOCUMENT
+# =====================================================
+
+def get_document_or_404(
+    document_id: int,
+    db: Session,
+) -> Document:
+
+    document = db.query(Document).filter(
+        Document.id == document_id
+    ).first()
+
+    if document is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found",
+        )
+
+    return document
+
+
+# =====================================================
+# HELPER 2: VERIFY STORAGE PATH
+# =====================================================
+
+def get_safe_storage_path(document: Document) -> Path:
+
+    try:
+        stored_path = Path(document.stored_path).resolve(
+            strict=True
+        )
+
+        # Prevent access outside the storage directory
+        if not stored_path.is_relative_to(STORAGE_DIR):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Document file not found",
+            )
+
+        # Only regular files are accepted
+        if not stored_path.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Document file not found",
+            )
+
+        return stored_path
+
+    except (OSError, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document file not found",
+        )
+
+
+# =====================================================
+# 1. UPLOAD DOCUMENT
+# POST /api/documents
+# ADMIN + EDITOR
+# =====================================================
+
+@router.post(
+    "",
+    response_model=DocumentResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def upload_document(
+    title: str = Form(..., min_length=1, max_length=200),
+    file: UploadFile = File(...),
+
+    db: Session = Depends(get_db),
+
+    current_user: User = Depends(
+        require_editor_or_admin
+    ),
+):
+
+    # Validate title
+    title = title.strip()
+
+    if not title:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Document title cannot be empty",
+        )
+
+    # Validate filename
+    if not file.filename:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid filename",
+        )
+
+    # Read only MAX_FILE_SIZE + 1 bytes
+    contents = file.file.read(MAX_FILE_SIZE + 1)
+
+    if len(contents) > MAX_FILE_SIZE:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Maximum file size is 10 MB",
+        )
+
+    # Remove any client-supplied directory components
+    original_filename = file.filename.replace("\\", "/").split("/")[-1]
+
+    if not original_filename or original_filename in (".", ".."):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid filename",
+        )
+
+    # Generate a server-controlled storage filename
+    extension = Path(original_filename).suffix.lower()
+
+    if len(extension) > 15 or (
+        extension and not extension[1:].isalnum()
+    ):
+        extension = ""
+
+    stored_filename = f"{uuid.uuid4().hex}{extension}"
+
+    stored_path = STORAGE_DIR / stored_filename
+
+    try:
+
+        # Exclusive creation prevents overwriting an existing file
+        with stored_path.open("xb") as destination:
+            destination.write(contents)
+
+        document = Document(
+            title=title,
+            filename=original_filename,
+            stored_path=str(stored_path),
+            content_type=file.content_type or "application/octet-stream",
+            file_size=len(contents),
+            owner_id=current_user.id,
+        )
+
+        db.add(document)
+        db.commit()
+        db.refresh(document)
+
+        return document
+
+    except Exception:
+
+        db.rollback()
+
+        # Remove the physical file if database insertion fails
+        if stored_path.exists():
+            stored_path.unlink()
+
+        raise
+
+    finally:
+        file.file.close()
+
+
+# =====================================================
+# 2. LIST DOCUMENTS
+# GET /api/documents
+# ALL AUTHENTICATED ROLES
+# =====================================================
+
+@router.get(
+    "",
+    response_model=list[DocumentResponse],
+)
+def list_documents(
+    db: Session = Depends(get_db),
+
+    current_user: User = Depends(
+        require_any_role
+    ),
+):
+
+    query = db.query(Document)
+
+    # Admin can see all documents
+    # Editor and Viewer can see only their own
+
+    if current_user.role != RoleEnum.ADMIN:
+
+        query = query.filter(
+            Document.owner_id == current_user.id
+        )
+
+    return query.order_by(
+        Document.created_at.desc()
+    ).all()
+
+
+# =====================================================
+# 3. READ DOCUMENT DETAILS
+# GET /api/documents/{document_id}
+# ALL AUTHENTICATED ROLES
+# =====================================================
+
+@router.get(
+    "/{document_id}",
+    response_model=DocumentResponse,
+)
+def get_document(
+    document_id: int,
+
+    db: Session = Depends(get_db),
+
+    current_user: User = Depends(
+        require_any_role
+    ),
+):
+
+    document = get_document_or_404(
+        document_id,
+        db,
+    )
+
+    verify_document_access(
+        document,
+        current_user,
+        write=False,
+    )
+
+    return document
+
+
+# =====================================================
+# 4. DOWNLOAD DOCUMENT
+# GET /api/documents/{document_id}/download
+# ALL AUTHENTICATED ROLES
+# =====================================================
+
+@router.get(
+    "/{document_id}/download",
+)
+def download_document(
+    document_id: int,
+
+    db: Session = Depends(get_db),
+
+    current_user: User = Depends(
+        require_any_role
+    ),
+):
+
+    document = get_document_or_404(
+        document_id,
+        db,
+    )
+
+    verify_document_access(
+        document,
+        current_user,
+        write=False,
+    )
+
+    stored_path = get_safe_storage_path(document)
+
+    # Force download instead of displaying potentially active content
+    return FileResponse(
+        path=str(stored_path),
+        filename=document.filename,
+        media_type="application/octet-stream",
+        content_disposition_type="attachment",
+    )
+
+
+# =====================================================
+# 5. UPDATE DOCUMENT METADATA
+# PATCH /api/documents/{document_id}
+# ADMIN + EDITOR
+# =====================================================
+
+@router.patch(
+    "/{document_id}",
+    response_model=DocumentResponse,
+)
+def update_document(
+    document_id: int,
+
+    data: DocumentUpdate,
+
+    db: Session = Depends(get_db),
+
+    current_user: User = Depends(
+        require_editor_or_admin
+    ),
+):
+
+    document = get_document_or_404(
+        document_id,
+        db,
+    )
+
+    verify_document_access(
+        document,
+        current_user,
+        write=True,
+    )
+
+    document.title = data.title
+
+    try:
+
+        db.commit()
+        db.refresh(document)
+
+        return document
+
+    except Exception:
+
+        db.rollback()
+        raise
+
+
+# =====================================================
+# 6. DELETE DOCUMENT
+# DELETE /api/documents/{document_id}
+# ADMIN + EDITOR
+# =====================================================
+
+@router.delete(
+    "/{document_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def delete_document(
+    document_id: int,
+
+    db: Session = Depends(get_db),
+
+    current_user: User = Depends(
+        require_editor_or_admin
+    ),
+):
+
+    document = get_document_or_404(
+        document_id,
+        db,
+    )
+
+    verify_document_access(
+        document,
+        current_user,
+        write=True,
+    )
+
+    # Resolve and validate the path before deleting the database record
+    stored_path = get_safe_storage_path(document)
+
+    try:
+
+        # Delete the database record first
+        db.delete(document)
+        db.commit()
+
+    except Exception:
+
+        db.rollback()
+        raise
+
+    # Remove the physical file after successful database commit
+    try:
+
+        stored_path.unlink(missing_ok=True)
+
+    except OSError:
+
+        # The database record is already deleted.
+        # An orphaned file can be cleaned up separately.
+        pass
+
+    return None
+
+===== C:\Users\Aya\SecureDoc\app\routers\users.py =====
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.orm import Session
+
+from app.database.connection import get_db
+from app.database.models import User, RoleEnum
+
+from app.core.permissions import require_admin
+from app.schemas.user import (
+    RoleUpdateRequest,
+    UserResponse
+)
+
+
+router = APIRouter(
+    prefix="/api/users",
+    tags=["Users - RBAC"]
+)
+
+
+# ----------------------------------------
+# List all users (ADMIN ONLY)
+# ----------------------------------------
+
+@router.get(
+    "",
+    response_model=list[UserResponse]
+)
+def list_users(
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin)
+):
+
+    return db.query(User).all()
+
+
+# ----------------------------------------
+# Update user role (ADMIN ONLY)
+# ----------------------------------------
+
+@router.patch(
+    "/{user_id}/role",
+    response_model=UserResponse
+)
+def update_user_role(
+    user_id: int,
+    data: RoleUpdateRequest,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin)
+):
+
+    target_user = db.query(User).filter(
+        User.id == user_id
+    ).first()
+
+    if not target_user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found"
+        )
+
+    # Prevent accidental self-demotion
+    if (
+        target_user.id == admin.id
+        and data.role != RoleEnum.ADMIN
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot demote your own admin account"
+        )
+
+    # Prevent removing the last administrator
+    if (
+        target_user.role == RoleEnum.ADMIN
+        and data.role != RoleEnum.ADMIN
+    ):
+        admin_count = db.query(User).filter(
+            User.role == RoleEnum.ADMIN,
+            User.is_active == True
+        ).count()
+
+        if admin_count <= 1:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot remove the last active administrator"
+            )
+
+    target_user.role = data.role
+
+    db.commit()
+    db.refresh(target_user)
+
+    return target_user
+
+===== C:\Users\Aya\SecureDoc\app\schemas\__init__.py =====
+
+===== C:\Users\Aya\SecureDoc\app\schemas\audit.py =====
+
+===== C:\Users\Aya\SecureDoc\app\schemas\auth.py =====
+
+from pydantic import BaseModel, EmailStr, Field
+
+
+class UserRegister(BaseModel):
+    username: str = Field(
+        min_length=3,
+        max_length=50,
+        pattern=r"^[a-zA-Z0-9_.-]+$"
+    )
+
+    email: EmailStr
+
+    password: str = Field(
+        min_length=12,
+        max_length=128
+    )
+
+
+class UserLogin(BaseModel):
+    email: EmailStr
+
+    password: str = Field(
+        min_length=1,
+        max_length=128
+    )
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str = Field(min_length=20)
+
+
+class LogoutRequest(BaseModel):
+    refresh_token: str = Field(min_length=20)
+
+
+class UserResponse(BaseModel):
+    id: int
+    username: str
+    email: EmailStr
+    role: str
+    is_active: bool
+
+    model_config = {"from_attributes": True}
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    refresh_token: str
+    token_type: str = "bearer"
+    expires_in: int
+
+
+class MessageResponse(BaseModel):
+    message: str
+
+===== C:\Users\Aya\SecureDoc\app\schemas\document.py =====
+from datetime import datetime
+from pydantic import BaseModel, Field, ConfigDict, field_validator
+
+
+class DocumentUpdate(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Document title cannot be empty")
+        return value
+
+
+class DocumentResponse(BaseModel):
+    id: int
+    title: str
+    filename: str
+    content_type: str
+    file_size: int
+    owner_id: int
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+===== C:\Users\Aya\SecureDoc\app\schemas\user.py =====
+
+from pydantic import BaseModel, ConfigDict
+
+from app.database.models import RoleEnum
+
+
+class RoleUpdateRequest(BaseModel):
+    role: RoleEnum
+
+
+class UserResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    username: str
+    email: str
+    role: RoleEnum
+    is_active: bool
+
+===== C:\Users\Aya\SecureDoc\app\services\__init__.py =====
+
+===== C:\Users\Aya\SecureDoc\app\services\audit_service.py =====
+
+===== C:\Users\Aya\SecureDoc\app\services\auth_service.py =====
+
+===== C:\Users\Aya\SecureDoc\app\services\document_service.py =====
+import os
+import uuid
+from fastapi import HTTPException, UploadFile, status
+from app.core.config import settings
+
+ALLOWED_EXTENSIONS = {".pdf", ".txt", ".md", ".docx", ".png", ".jpg", ".jpeg"}
+
+# Magic byte signatures for binary formats
+MAGIC_SIGNATURES = {
+    ".pdf": [b"%PDF-"],
+    ".png": [b"\x89PNG\r\n\x1a\n"],
+    ".jpg": [b"\xff\xd8\xff"],
+    ".jpeg": [b"\xff\xd8\xff"],
+    ".docx": [b"PK\x03\x04"],  # DOCX is a ZIP container
+}
+
+
+def validate_file_signature(ext: str, content: bytes) -> bool:
+    if ext in {".txt", ".md"}:
+        try:
+            content.decode("utf-8")
+            return True
+        except UnicodeDecodeError:
+            return False
+    signatures = MAGIC_SIGNATURES.get(ext, [])
+    return any(content.startswith(sig) for sig in signatures)
+
+
+def save_uploaded_file(file: UploadFile) -> tuple[str, str, int]:
+    original_name = os.path.basename(file.filename or "document.txt")
+    _, ext = os.path.splitext(original_name)
+    ext = ext.lower()
+
+    if ext not in ALLOWED_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported file extension '{ext}'. Allowed: {sorted(ALLOWED_EXTENSIONS)}",
+        )
+
+    content = file.file.read()
+    file_size = len(content)
+    max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+
+    if file_size == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Empty file is not allowed",
+        )
+    if file_size > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"File exceeds maximum size of {settings.MAX_UPLOAD_SIZE_MB} MB",
+        )
+    if not validate_file_signature(ext, content):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="File content does not match its declared extension",
+        )
+
+    os.makedirs(settings.STORAGE_DIR, exist_ok=True)
+    safe_filename = f"{uuid.uuid4().hex}{ext}"
+    base_dir = os.path.realpath(settings.STORAGE_DIR)
+    full_path = os.path.realpath(os.path.join(base_dir, safe_filename))
+
+    # Prevent path traversal outside storage/
+    if not full_path.startswith(base_dir + os.sep):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid storage path",
+        )
+
+    with open(full_path, "wb") as f:
+        f.write(content)
+
+    return original_name, full_path, file_size
+
+===== C:\Users\Aya\SecureDoc\tests\__init__.py =====
+
+===== C:\Users\Aya\SecureDoc\tests\conftest.py =====
+
+===== C:\Users\Aya\SecureDoc\tests\test_auth.py =====
+
+===== C:\Users\Aya\SecureDoc\tests\test_documents.py =====
+
+===== C:\Users\Aya\SecureDoc\tests\test_permissions.py =====
+
+===== C:\Users\Aya\SecureDoc\tests\test_security.py =====
+
+===== C:\Users\Aya\SecureDoc\tests\test_users.py =====
+
+===== C:\Users\Aya\SecureDoc\requirements.txt =====
+
+fastapi
+uvicorn[standard]
+sqlalchemy
+pydantic
+pydantic-settings
+python-dotenv
+PyJWT
+pwdlib[argon2]
+python-multipart
+slowapi
+pytest
+httpx
+email-validator
+
+===== C:\Users\Aya\SecureDoc\.gitignore =====
+.venv/
+__pycache__/
+*.pyc
+.env
+*.db
+storage/*
+!storage/.gitkeep
+.pytest_cache/
+.coverage
+htmlcov/
+
+===== C:\Users\Aya\SecureDoc\.env.example =====
+APP_NAME="SecureDoc API"
+ENVIRONMENT="development"
+SECRET_KEY="CHANGE_ME_TO_A_64_CHAR_RANDOM_HEX_STRING"
+ALGORITHM="HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES=15
+REFRESH_TOKEN_EXPIRE_DAYS=7
+DATABASE_URL="sqlite:///./securedoc.db"
+STORAGE_DIR="./storage"
+MAX_UPLOAD_SIZE_MB=10
