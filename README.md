@@ -6,7 +6,7 @@
 
 ## System Architecture
 
-![SecureDoc Security Architecture](docs/FastAPI%20JWT%20Security%20Architecture.jpg)
+![SecureDoc Security Architecture](docs/FastAPI%20JWT%20Security%20Architecture.png)
 
 ---
 
